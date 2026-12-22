@@ -27,7 +27,10 @@ button,label{font:inherit;font-weight:600;border:0;border-radius:8px;padding:12p
 #start{background:var(--ink);color:var(--bg);flex-basis:100%}
 ol{padding:0;list-style:none}
 li{display:flex;justify-content:space-between;gap:12px;padding:8px 0;border-bottom:1px solid var(--card);overflow-wrap:anywhere}
-li span:last-child{color:var(--mute);white-space:nowrap}
+li span:first-child{flex:1}
+li span:nth-child(2){color:var(--mute);white-space:nowrap}
+.del{flex:none;padding:4px 12px}
+#undo{flex-basis:100%;border:2px solid var(--dup)}
 #file{position:absolute;opacity:0;width:1px;height:1px}
 </style>
 </head>
@@ -40,6 +43,8 @@ li span:last-child{color:var(--mute);white-space:nowrap}
 <button id="start">เปิดกล้อง</button>
 <label for="file">สแกนจากรูปถ่าย</label><input id="file" type="file" accept="image/*" capture="environment">
 <button id="copy">คัดลอกรายการ</button>
+<button id="torch" hidden>เปิด/ปิดไฟฉาย</button>
+<button id="undo">ลบรายการล่าสุด</button>
 <button id="reset">ล้างทั้งหมด</button>
 </div>
 <ol id="list"></ol>
@@ -59,7 +64,9 @@ function render(){
   $('list').textContent='';
   [...items].reverse().forEach(it=>{
     const li=document.createElement('li'),a=document.createElement('span'),b=document.createElement('span');
-    a.textContent=it.code;b.textContent=it.time;li.append(a,b);$('list').append(li);
+    a.textContent=it.code;b.textContent=it.time;const x=document.createElement('button');x.textContent='ลบ';x.className='del';
+    x.onclick=()=>{items.splice(items.indexOf(it),1);save();render();say('ลบแล้ว: '+it.code)};
+    li.append(a,b,x);$('list').append(li);
   });
 }
 function say(text,cls){$('msg').textContent=text;$('msg').className=cls||''}
@@ -68,6 +75,14 @@ function beep(freq){
   const o=audio.createOscillator(),g=audio.createGain();
   o.frequency.value=freq;g.gain.value=.15;o.connect(g).connect(audio.destination);
   o.start();o.stop(audio.currentTime+.12);
+}
+const hits={};
+function read(code){ // ต้องอ่านได้ตรงกัน 3 ครั้งติดกันจึงยอมรับ
+  const n=Date.now();
+  let h=hits[code];
+  if(!h||n-h.t>600)h=hits[code]={c:0};
+  h.c++;h.t=n;
+  if(h.c>=2)handle(code);
 }
 function handle(code){
   const now=Date.now(),last=seen[code]||0;
@@ -82,7 +97,47 @@ function handle(code){
     if(navigator.vibrate)navigator.vibrate(80);
   }
 }
+async function makeDecoder(){
+  const names=['ean_13','ean_8','upc_a','code_128','qr_code'];
+  if('BarcodeDetector' in window){
+    const f=(await BarcodeDetector.getSupportedFormats()).filter(x=>names.includes(x));
+    if(f.length){const d=new BarcodeDetector({formats:f});return async c=>(await d.detect(c)).map(r=>r.rawValue)}
+  }
+  const Z=ZXing,F=Z.BarcodeFormat,r=new Z.MultiFormatReader();
+  r.setHints(new Map([[Z.DecodeHintType.POSSIBLE_FORMATS,[F.EAN_13,F.EAN_8,F.UPC_A,F.CODE_128,F.QR_CODE]],[Z.DecodeHintType.TRY_HARDER,true]]));
+  return async c=>[r.decodeWithState(new Z.BinaryBitmap(new Z.HybridBinarizer(new Z.HTMLCanvasElementLuminanceSource(c)))).getText()];
+}
+// ภาพมืดหรือจางเกินไปจะไม่ถูกอ่าน
+function usable(ctx,w,h){
+  const d=ctx.getImageData(0,0,w,h).data;
+  let s=0,q=0,n=0;
+  for(let i=0;i<d.length;i+=64){const y=(d[i]*3+d[i+1]*6+d[i+2])/10;s+=y;q+=y*y;n++}
+  const mean=s/n;
+  return mean>55&&Math.sqrt(q/n-mean*mean)>28;
+}
+async function scan(){
+  const v=$('video'),decode=await makeDecoder(),mine=stream;
+  v.srcObject=stream;await v.play();
+  const c=document.createElement('canvas'),ctx=c.getContext('2d',{willReadFrequently:true});
+  const loop=async()=>{
+    if(stream!==mine)return;
+    const vw=v.videoWidth,vh=v.videoHeight;
+    if(vw){
+      const w=vw*.9,h=Math.min(vh,vw*.75)*.6,k=Math.min(1,960/w);
+      c.width=w*k;c.height=h*k;
+      ctx.drawImage(v,(vw-w)/2,(vh-h)/2,w,h,0,0,c.width,c.height);
+      if(usable(ctx,c.width,c.height)){
+        try{(await decode(c)).forEach(x=>{if(stream===mine)read(x)})}catch(e){}
+      }else for(const key in hits)delete hits[key];
+    }
+    if(stream===mine)timer=setTimeout(loop,20);
+  };
+  loop();
+  const track=stream.getVideoTracks()[0];
+  $('torch').hidden=!(track.getCapabilities&&track.getCapabilities().torch);
+}
 function stop(){
+  $('torch').hidden=true;torchOn=false;
   clearTimeout(timer);timer=null;
   if(reader){reader.reset();reader=null}
   if(stream)stream.getTracks().forEach(t=>t.stop());
@@ -93,23 +148,7 @@ async function start(){
   $('start').disabled=true;
   try{
     stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment',width:{ideal:1280}}});
-    let detector=null;
-    if('BarcodeDetector' in window){
-      const f=await BarcodeDetector.getSupportedFormats();
-      if(f.length)detector=new BarcodeDetector({formats:f});
-    }
-    if(detector){
-      $('video').srcObject=stream;await $('video').play();
-      const mine=stream;
-      const loop=async()=>{
-        try{(await detector.detect($('video'))).forEach(r=>handle(r.rawValue))}catch(e){}
-        if(stream===mine)timer=setTimeout(loop,150);
-      };
-      loop();
-    }else{
-      reader=new ZXing.BrowserMultiFormatReader(null,150);
-      await reader.decodeFromStream(stream,$('video'),r=>{if(r)handle(r.getText())});
-    }
+    await scan();
     $('start').textContent='หยุดกล้อง';say('กำลังสแกน กวาดกล้องผ่านบาร์โค้ดได้เลย');
   }catch(e){
     stop();say('เปิดกล้องในหน้านี้ไม่ได้ ตรวจสิทธิ์กล้อง หรือใช้ “สแกนจากรูปถ่าย”','dup');
@@ -129,6 +168,15 @@ $('file').onchange=async e=>{
 $('copy').onclick=async()=>{
   try{await navigator.clipboard.writeText(items.map(i=>i.code).join('\n'));say('คัดลอก '+items.length+' รายการแล้ว')}
   catch(e){say('คัดลอกอัตโนมัติไม่ได้ กดค้างเลือกรายการด้านล่างแทน','dup')}
+};
+let torchOn=false;
+$('torch').onclick=async()=>{
+  try{await stream.getVideoTracks()[0].applyConstraints({advanced:[{torch:!torchOn}]});torchOn=!torchOn}
+  catch(e){say('เปิดไฟฉายไม่ได้','dup')}
+};
+$('undo').onclick=()=>{
+  const it=items.pop();if(!it)return;
+  save();render();say('ลบแล้ว: '+it.code);
 };
 $('reset').onclick=()=>{
   if(!armed){armed=true;$('reset').textContent='กดอีกครั้งเพื่อล้าง';setTimeout(()=>{armed=false;$('reset').textContent='ล้างทั้งหมด'},3000);return}
