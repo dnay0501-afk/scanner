@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>สแกนนับบาร์โค้ด</title>
+<meta name="claude:search" content="ตัวสแกนและนับบาร์โค้ด (barcode scanner counter) ใช้กล้องมือถือกวาดสแกน นับเฉพาะรหัสที่ไม่ซ้ำ รหัสที่สแกนแล้วจะแจ้งเตือนและไม่นับซ้ำ มีตัวเลขนับขนาดใหญ่และรายการรหัส">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Thai:wght@400;600;700&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light;--bg:#eef1f3;--card:#fff;--ink:#14202b;--mute:#5d6b76;--new:#0a7d52;--dup:#b45309;--on:#fff;box-sizing:border-box;padding:env(safe-area-inset-top,0) 0 env(safe-area-inset-bottom,0)}
+@media(prefers-color-scheme:dark){:root:not([data-theme=light]){color-scheme:dark;--bg:#10161c;--card:#1b242d;--ink:#eaf0f4;--mute:#9aabb8;--new:#34c98a;--dup:#f0a030;--on:#08120d}}
+:root[data-theme=dark]{color-scheme:dark;--bg:#10161c;--card:#1b242d;--ink:#eaf0f4;--mute:#9aabb8;--new:#34c98a;--dup:#f0a030;--on:#08120d}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 "IBM Plex Sans Thai",sans-serif}
+main{max-width:480px;margin:auto;padding:16px}
+.top{display:flex;justify-content:space-between;align-items:center}
+h1{font-size:18px;margin:0}
+#count{font-size:64px;font-weight:700;line-height:1.1;font-variant-numeric:tabular-nums}
+.view{position:relative;background:#000;border-radius:12px;overflow:hidden;aspect-ratio:4/3;margin:8px 0}
+video{width:100%;height:100%;object-fit:cover}
+.line{position:absolute;left:8%;right:8%;top:50%;height:2px;background:#ff4a3d}
+#msg{padding:12px;border-radius:8px;background:var(--card);font-weight:600;min-height:48px;overflow-wrap:anywhere}
+#msg.new{background:var(--new);color:var(--on)}
+#msg.dup{background:var(--dup);color:var(--on)}
+.btns{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0}
+button,label{font:inherit;font-weight:600;border:0;border-radius:8px;padding:12px;background:var(--card);color:var(--ink);flex:1;text-align:center;cursor:pointer}
+#start{background:var(--ink);color:var(--bg);flex-basis:100%}
+ol{padding:0;list-style:none}
+li{display:flex;justify-content:space-between;gap:12px;padding:8px 0;border-bottom:1px solid var(--card);overflow-wrap:anywhere}
+li span:last-child{color:var(--mute);white-space:nowrap}
+#file{position:absolute;opacity:0;width:1px;height:1px}
+</style>
+</head>
+<body>
+<main>
+<div class="top"><h1>นับแล้ว (ชิ้น)</h1><div id="count">0</div></div>
+<div class="view"><video id="video" playsinline muted></video><div class="line"></div></div>
+<div id="msg" role="status">กด “เปิดกล้อง” แล้วกวาดผ่านบาร์โค้ด</div>
+<div class="btns">
+<button id="start">เปิดกล้อง</button>
+<label for="file">สแกนจากรูปถ่าย</label><input id="file" type="file" accept="image/*" capture="environment">
+<button id="copy">คัดลอกรายการ</button>
+<button id="reset">ล้างทั้งหมด</button>
+</div>
+<ol id="list"></ol>
+</main>
+<script src="https://cdn.jsdelivr.net/npm/@zxing/library@0.21.3/umd/index.min.js"></script>
+<script>
+const $=id=>document.getElementById(id);
+const KEY='barcode-counter';
+let items=[];
+try{items=JSON.parse(localStorage.getItem(KEY))||[]}catch(e){}
+const seen={};
+let stream=null,reader=null,timer=null,audio=null,armed=false;
+
+function save(){try{localStorage.setItem(KEY,JSON.stringify(items))}catch(e){}}
+function render(){
+  $('count').textContent=items.length;
+  $('list').textContent='';
+  [...items].reverse().forEach(it=>{
+    const li=document.createElement('li'),a=document.createElement('span'),b=document.createElement('span');
+    a.textContent=it.code;b.textContent=it.time;li.append(a,b);$('list').append(li);
+  });
+}
+function say(text,cls){$('msg').textContent=text;$('msg').className=cls||''}
+function beep(freq){
+  if(!audio)return;
+  const o=audio.createOscillator(),g=audio.createGain();
+  o.frequency.value=freq;g.gain.value=.15;o.connect(g).connect(audio.destination);
+  o.start();o.stop(audio.currentTime+.12);
+}
+function handle(code){
+  const now=Date.now(),last=seen[code]||0;
+  seen[code]=now;
+  if(now-last<1500)return; // ยังอยู่ในกล้อง ไม่ต้องแจ้งซ้ำ
+  if(items.some(i=>i.code===code)){
+    say('สแกนแล้ว ไม่นับซ้ำ: '+code,'dup');beep(300);
+  }else{
+    items.push({code,time:new Date().toLocaleTimeString('th-TH')});
+    save();render();
+    say('นับเพิ่มแล้ว: '+code,'new');beep(1200);
+    if(navigator.vibrate)navigator.vibrate(80);
+  }
+}
+function stop(){
+  clearTimeout(timer);timer=null;
+  if(reader){reader.reset();reader=null}
+  if(stream)stream.getTracks().forEach(t=>t.stop());
+  stream=null;$('video').srcObject=null;$('start').textContent='เปิดกล้อง';
+}
+async function start(){
+  try{audio=audio||new AudioContext();audio.resume()}catch(e){}
+  $('start').disabled=true;
+  try{
+    stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment',width:{ideal:1280}}});
+    let detector=null;
+    if('BarcodeDetector' in window){
+      const f=await BarcodeDetector.getSupportedFormats();
+      if(f.length)detector=new BarcodeDetector({formats:f});
+    }
+    if(detector){
+      $('video').srcObject=stream;await $('video').play();
+      const mine=stream;
+      const loop=async()=>{
+        try{(await detector.detect($('video'))).forEach(r=>handle(r.rawValue))}catch(e){}
+        if(stream===mine)timer=setTimeout(loop,150);
+      };
+      loop();
+    }else{
+      reader=new ZXing.BrowserMultiFormatReader(null,150);
+      await reader.decodeFromStream(stream,$('video'),r=>{if(r)handle(r.getText())});
+    }
+    $('start').textContent='หยุดกล้อง';say('กำลังสแกน กวาดกล้องผ่านบาร์โค้ดได้เลย');
+  }catch(e){
+    stop();say('เปิดกล้องในหน้านี้ไม่ได้ ตรวจสิทธิ์กล้อง หรือใช้ “สแกนจากรูปถ่าย”','dup');
+  }
+  $('start').disabled=false;
+}
+$('start').onclick=()=>stream?stop():start();
+$('file').onchange=async e=>{
+  const f=e.target.files[0];if(!f)return;
+  const url=URL.createObjectURL(f);
+  try{
+    const r=await new ZXing.BrowserMultiFormatReader().decodeFromImageUrl(url);
+    delete seen[r.getText()];handle(r.getText());
+  }catch(err){say('อ่านบาร์โค้ดจากรูปไม่ได้ ถ่ายใกล้ขึ้นและให้คมชัด','dup')}
+  URL.revokeObjectURL(url);e.target.value='';
+};
+$('copy').onclick=async()=>{
+  try{await navigator.clipboard.writeText(items.map(i=>i.code).join('\n'));say('คัดลอก '+items.length+' รายการแล้ว')}
+  catch(e){say('คัดลอกอัตโนมัติไม่ได้ กดค้างเลือกรายการด้านล่างแทน','dup')}
+};
+$('reset').onclick=()=>{
+  if(!armed){armed=true;$('reset').textContent='กดอีกครั้งเพื่อล้าง';setTimeout(()=>{armed=false;$('reset').textContent='ล้างทั้งหมด'},3000);return}
+  armed=false;$('reset').textContent='ล้างทั้งหมด';items=[];save();render();say('ล้างแล้ว');
+};
+render();
+</script>
+</body>
+</html>
